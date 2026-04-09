@@ -21,7 +21,8 @@ public class ExportPcapCommand : PSCmdlet
     public string Path { get; set; } = string.Empty;
 
     [Parameter(Mandatory = false)]
-    public SwitchParameter Invoke { get; set; }
+    [Alias("Invoke")]
+    public SwitchParameter Open { get; set; }
 
     private MemoryStream? _stream;
     private BinaryWriter? _writer;
@@ -123,7 +124,7 @@ public class ExportPcapCommand : PSCmdlet
 
         File.WriteAllBytes(resolvedPath, bytes);
 
-        if (Invoke)
+        if (Open)
         {
             try
             {

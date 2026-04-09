@@ -27,6 +27,12 @@ public class GetDiscoveryProtocolDataCommand : PSCmdlet
 
         foreach (var item in Packet)
         {
+            if (item.Fragment == null || item.Fragment.Length == 0)
+            {
+                WriteWarning("Packet does not contain frame bytes and was skipped.");
+                continue;
+            }
+
             PSObject? packetData = null;
 
             if (string.Equals(item.DiscoveryProtocolType, "CDP", StringComparison.OrdinalIgnoreCase))
