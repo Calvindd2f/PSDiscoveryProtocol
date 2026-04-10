@@ -15,10 +15,6 @@ $targetFrameworks = @('net48', 'net8.0-windows')
 Write-Host "Building $projectPath ($Configuration)..."
 dotnet build $projectPath -c $Configuration
 
-if (Test-Path -LiteralPath $moduleBinRoot) {
-    Remove-Item -LiteralPath $moduleBinRoot -Recurse -Force
-}
-
 $null = New-Item -Path $moduleBinRoot -ItemType Directory -Force
 
 foreach ($tfm in $targetFrameworks) {
@@ -29,7 +25,12 @@ foreach ($tfm in $targetFrameworks) {
 
     $destinationPath = Join-Path -Path $moduleBinRoot -ChildPath $tfm
     $null = New-Item -Path $destinationPath -ItemType Directory -Force
-    Copy-Item -Path (Join-Path -Path $sourcePath -ChildPath '*') -Destination $destinationPath -Recurse -Force
+    try {
+        Copy-Item -Path (Join-Path -Path $sourcePath -ChildPath '*') -Destination $destinationPath -Recurse -Force -ErrorAction Stop
+    }
+    catch {
+        throw "Failed to stage binaries to '$destinationPath'. Close shells that imported this module and run the script again. $($_.Exception.Message)"
+    }
 }
 
 Write-Host "Module binaries staged in $moduleBinRoot"

@@ -16,6 +16,8 @@ namespace PSDiscoveryProtocol;
 [Alias("Capture-CDPPacket", "Capture-LLDPPacket")]
 public class InvokeDiscoveryProtocolCaptureCommand : PSCmdlet
 {
+    private const string StandardCimNamespace = @"root\StandardCimv2";
+
     [Parameter(ParameterSetName = "RemoteCapture", Mandatory = false, Position = 0, ValueFromPipeline = true, ValueFromPipelineByPropertyName = true)]
     [Alias("CN", "Computer")]
     public string[] ComputerName { get; set; } = new[] { Environment.MachineName };
@@ -87,9 +89,15 @@ public class InvokeDiscoveryProtocolCaptureCommand : PSCmdlet
             WriteVerbose($"TargetComputer: {computer}");
 
             CimSession? cimSession = null;
+            var currentOperation = "Initialize capture";
             try
             {
-                if (ParameterSetName == "LocalCapture" || string.Equals(computer, "localhost", StringComparison.OrdinalIgnoreCase) || string.Equals(computer, Environment.MachineName, StringComparison.OrdinalIgnoreCase))
+                var isLocalTarget = ParameterSetName == "LocalCapture" ||
+                    string.Equals(computer, "localhost", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(computer, Environment.MachineName, StringComparison.OrdinalIgnoreCase);
+
+                currentOperation = "Create CIM session";
+                if (isLocalTarget)
                 {
                     var dcomOptions = new DComSessionOptions();
                     cimSession = CimSession.Create(computer, dcomOptions);
@@ -123,8 +131,9 @@ public class InvokeDiscoveryProtocolCaptureCommand : PSCmdlet
                 WriteVerbose($"ETLFilePath: {tempPath}");
 
                 // Find Net Adapters
+                currentOperation = "Query active wired adapters";
                 var query = "SELECT * FROM MSFT_NetAdapter WHERE InterfaceOperationalStatus = 1 AND InterfaceType = 6";
-                var adapters = cimSession.QueryInstances(@"root\StandardCimv2", "WQL", query).ToList();
+                var adapters = cimSession.QueryInstances(StandardCimNamespace, "WQL", query).ToList();
 
                 if (adapters.Count == 0)
                 {
@@ -143,19 +152,18 @@ public class InvokeDiscoveryProtocolCaptureCommand : PSCmdlet
                     }
                 }
 
-                var sessionName = $"Capture-{DateTime.Now:s}";
+                // Keep session names simple and WMI-safe (avoid punctuation such as ':').
+                var sessionName = $"PSDiscoveryProtocol-{Guid.NewGuid():N}";
 
                 if (Force)
                 {
-                    // Cleanup existing instances
-                    var existingSessions = cimSession.QueryInstances(@"root\StandardCimv2", "WQL", "SELECT * FROM MSFT_NetEventSession");
+                    currentOperation = "Force cleanup of existing NetEvent objects";
+                    WriteVerbose("Force specified: cleaning up existing NetEvent sessions.");
+                    CleanupAllNetEventAdapters(cimSession);
+                    var existingSessions = cimSession.QueryInstances(StandardCimNamespace, "WQL", "SELECT * FROM MSFT_NetEventSession");
                     foreach (var existingSession in existingSessions)
                     {
-                        if (existingSession.CimInstanceProperties["SessionStatus"]?.Value is byte status && status == 1) // Running
-                        {
-                            cimSession.InvokeMethod(existingSession, "Stop", new CimMethodParametersCollection());
-                        }
-                        cimSession.DeleteInstance(existingSession);
+                        CleanupNetEventSession(cimSession, existingSession);
                     }
                 }
 
@@ -167,7 +175,8 @@ public class InvokeDiscoveryProtocolCaptureCommand : PSCmdlet
                 
                 try
                 {
-                    cimSession.CreateInstance(@"root\StandardCimv2", netEventSession);
+                    currentOperation = "Create NetEvent session";
+                    cimSession.CreateInstance(StandardCimNamespace, netEventSession);
                 }
                 catch (CimException ex) when (ex.NativeErrorCode == NativeErrorCode.AlreadyExists) // AlreadyExists or similar constraint
                 {
@@ -186,18 +195,40 @@ public class InvokeDiscoveryProtocolCaptureCommand : PSCmdlet
                 captureProvider.CimInstanceProperties.Add(CimProperty.Create("SessionName", sessionName, CimFlags.None));
                 captureProvider.CimInstanceProperties.Add(CimProperty.Create("CaptureType", (byte)2, CimFlags.None)); // Physical
                 captureProvider.CimInstanceProperties.Add(CimProperty.Create("LinkLayerAddress", linkLayerAddresses, CimFlags.None));
-                cimSession.CreateInstance(@"root\StandardCimv2", captureProvider);
+                currentOperation = "Create packet capture provider";
+                cimSession.CreateInstance(StandardCimNamespace, captureProvider);
 
+                currentOperation = "Bind network adapters to capture provider";
                 foreach (var adapter in adapters)
                 {
+                    var adapterName = adapter.CimInstanceProperties["Name"]?.Value?.ToString();
+                    if (string.IsNullOrWhiteSpace(adapterName))
+                    {
+                        continue;
+                    }
+
                     using var netEventAdapter = new CimInstance("MSFT_NetEventNetworkAdapter", @"root\StandardCimv2");
-                    netEventAdapter.CimInstanceProperties.Add(CimProperty.Create("Name", adapter.CimInstanceProperties["Name"].Value, CimFlags.None));
+                    netEventAdapter.CimInstanceProperties.Add(CimProperty.Create("Name", adapterName, CimFlags.None));
                     netEventAdapter.CimInstanceProperties.Add(CimProperty.Create("PromiscuousMode", true, CimFlags.None));
-                    cimSession.CreateInstance(@"root\StandardCimv2", netEventAdapter);
+
+                    try
+                    {
+                        cimSession.CreateInstance(StandardCimNamespace, netEventAdapter);
+                    }
+                    catch (CimException ex) when (isLocalTarget)
+                    {
+                        WriteVerbose($"CIM adapter bind failed for '{adapterName}': {ex.Message}. Falling back to Add-NetEventNetworkAdapter.");
+                        InvokeLocalAddNetEventNetworkAdapter(adapterName!);
+                    }
                 }
 
                 // Start Trace
-                var sessionObj = cimSession.GetInstance(@"root\StandardCimv2", netEventSession);
+                var sessionObj = GetNetEventSession(cimSession, sessionName);
+                if (sessionObj == null)
+                {
+                    throw new InvalidOperationException($"The NetEvent session '{sessionName}' was created but could not be retrieved.");
+                }
+                currentOperation = "Start capture session";
                 cimSession.InvokeMethod(sessionObj, "Start", new CimMethodParametersCollection());
 
                 // Wait
@@ -216,6 +247,7 @@ public class InvokeDiscoveryProtocolCaptureCommand : PSCmdlet
                 }
 
                 // Stop Trace
+                currentOperation = "Stop capture session";
                 cimSession.InvokeMethod(sessionObj, "Stop", new CimMethodParametersCollection());
 
                 // Parse Events
@@ -282,7 +314,8 @@ public class InvokeDiscoveryProtocolCaptureCommand : PSCmdlet
                     .ToList();
 
                 // Cleanup Trace 
-                cimSession.DeleteInstance(sessionObj);
+                currentOperation = "Cleanup capture session";
+                CleanupNetEventSession(cimSession, sessionObj);
 
                 if (!NoCleanup)
                 {
@@ -303,13 +336,115 @@ public class InvokeDiscoveryProtocolCaptureCommand : PSCmdlet
             }
             catch (Exception ex)
             {
-                WriteError(new ErrorRecord(ex, "NativeCaptureError", ErrorCategory.NotSpecified, computer));
+                var wrapped = new InvalidOperationException(
+                    $"Invoke-DiscoveryProtocolCapture failed during '{currentOperation}' on '{computer}': {ex.Message}",
+                    ex);
+                WriteError(new ErrorRecord(wrapped, "NativeCaptureError", ErrorCategory.NotSpecified, computer));
             }
             finally
             {
                 cimSession?.Dispose();
             }
         }
+    }
+
+    private static string EscapeWqlString(string value)
+    {
+        return value.Replace("'", "''");
+    }
+
+    private static CimInstance? GetNetEventSession(CimSession cimSession, string sessionName)
+    {
+        var escapedSessionName = EscapeWqlString(sessionName);
+        var query = $"SELECT * FROM MSFT_NetEventSession WHERE Name = '{escapedSessionName}'";
+        return cimSession.QueryInstances(StandardCimNamespace, "WQL", query).FirstOrDefault();
+    }
+
+    private void CleanupNetEventSession(CimSession cimSession, CimInstance session)
+    {
+        var sessionName = session.CimInstanceProperties["Name"]?.Value?.ToString();
+        if (string.IsNullOrWhiteSpace(sessionName))
+        {
+            return;
+        }
+
+        var sessionNameValue = sessionName!;
+        var escapedSessionName = EscapeWqlString(sessionNameValue);
+
+        try
+        {
+            var providerQuery = $"SELECT * FROM MSFT_NetEventPacketCaptureProvider WHERE SessionName = '{escapedSessionName}'";
+            foreach (var provider in cimSession.QueryInstances(StandardCimNamespace, "WQL", providerQuery).ToList())
+            {
+                try
+                {
+                    cimSession.DeleteInstance(provider);
+                }
+                catch (Exception ex)
+                {
+                    WriteVerbose($"Provider cleanup warning for session '{sessionNameValue}': {ex.Message}");
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            WriteVerbose($"Provider enumeration warning for session '{sessionNameValue}': {ex.Message}");
+        }
+
+        // MSFT_NetEventNetworkAdapter is global and not keyed by SessionName.
+        // We clean adapters separately during Force cleanup.
+
+        if (session.CimInstanceProperties["SessionStatus"]?.Value is byte status && status == 1)
+        {
+            try
+            {
+                cimSession.InvokeMethod(session, "Stop", new CimMethodParametersCollection());
+            }
+            catch (Exception ex)
+            {
+                WriteVerbose($"Stop session warning for '{sessionNameValue}': {ex.Message}");
+            }
+        }
+
+        try
+        {
+            cimSession.DeleteInstance(session);
+        }
+        catch (Exception ex)
+        {
+            WriteVerbose($"Delete session warning for '{sessionNameValue}': {ex.Message}");
+        }
+    }
+
+    private void CleanupAllNetEventAdapters(CimSession cimSession)
+    {
+        try
+        {
+            var adapters = cimSession.QueryInstances(StandardCimNamespace, "WQL", "SELECT * FROM MSFT_NetEventNetworkAdapter").ToList();
+            foreach (var adapter in adapters)
+            {
+                try
+                {
+                    cimSession.DeleteInstance(adapter);
+                }
+                catch (Exception ex)
+                {
+                    var adapterName = adapter.CimInstanceProperties["Name"]?.Value?.ToString() ?? "<unknown>";
+                    WriteVerbose($"Adapter cleanup warning for '{adapterName}': {ex.Message}");
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            WriteVerbose($"Adapter cleanup enumeration warning: {ex.Message}");
+        }
+    }
+
+    private void InvokeLocalAddNetEventNetworkAdapter(string adapterName)
+    {
+        var escapedName = adapterName.Replace("'", "''");
+        var script = $"Add-NetEventNetworkAdapter -Name '{escapedName}' -PromiscuousMode $true -ErrorAction Stop | Out-Null";
+        InvokeCommand.InvokeScript(script);
     }
 }
 

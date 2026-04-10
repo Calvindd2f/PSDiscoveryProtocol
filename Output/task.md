@@ -1,6 +1,0 @@
-- [x] Convert `ConvertFrom-CDPPacket` to `ConvertFromCdpPacketCommand` C# Cmdlet
-- [x] Convert `ConvertFrom-LLDPPacket` to `ConvertFromLldpPacketCommand` C# Cmdlet
-- [x] Convert `Get-DiscoveryProtocolData` to `GetDiscoveryProtocolDataCommand` C# wrapper Cmdlet
-- [x] Convert `Export-Pcap` to `ExportPcapCommand` C# Cmdlet using `System.IO.BinaryWriter`
-- [x] Replace comment block in `Class1.cs`
-- [x] Verify build and module health
